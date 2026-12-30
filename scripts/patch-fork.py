@@ -36,6 +36,8 @@ def main() -> int:
 
     def patch_project(text: str) -> str:
         text = text.replace(UPSTREAM_BUNDLE, bundle)
+        if "ITSAppUsesNonExemptEncryption:" not in text:
+            text = text.replace("        NSSupportsLiveActivities: true\n", "        NSSupportsLiveActivities: true\n        ITSAppUsesNonExemptEncryption: false\n", 1)
         if args.team_id:
             if re.search(r"^    DEVELOPMENT_TEAM:", text, flags=re.M):
                 text = re.sub(

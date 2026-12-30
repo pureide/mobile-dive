@@ -38,14 +38,14 @@ jobs:
 
           # Preserve our CI/automation overlay in a temp directory
           OVERLAY="$(mktemp -d)"
-          cp -R .github scripts ci_scripts "$OVERLAY/"
+          cp -R .github scripts ci_scripts .eas eas.json app.json package.json "$OVERLAY/"
 
           # Replace working tree cleanly with upstream/main
           git rm -rfq --ignore-unmatch .
           git checkout upstream/main -- .
 
           # Restore our CI/automation overlay and apply fork bundle ID patch
-          cp -R "$OVERLAY/.github" "$OVERLAY/scripts" "$OVERLAY/ci_scripts" .
+          cp -R "$OVERLAY/.github" "$OVERLAY/scripts" "$OVERLAY/ci_scripts" "$OVERLAY/.eas" "$OVERLAY/eas.json" "$OVERLAY/app.json" "$OVERLAY/package.json" .
           rm -rf "$OVERLAY"
           echo "$UPSTREAM_SHA" > .upstream-sha
           python3 scripts/patch-fork.py
