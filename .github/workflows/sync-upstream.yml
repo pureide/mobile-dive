@@ -1,0 +1,71 @@
+name: Sync Upstream PallavAg/mobile-dive
+
+on:
+  schedule:
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream and sync if changed
+        id: sync
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/PallavAg/mobile-dive.git || true
+          git fetch --depth 1 upstream main
+          UPSTREAM_SHA="$(git rev-parse upstream/main)"
+          CURRENT_SHA="$(cat .upstream-sha 2>/dev/null || echo "")"
+          echo "Upstream SHA: $UPSTREAM_SHA (tracked: $CURRENT_SHA)"
+          if [[ "$UPSTREAM_SHA" == "$CURRENT_SHA" ]]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Preserve our CI/automation overlay in a temp directory
+          OVERLAY="$(mktemp -d)"
+          cp -R .github scripts ci_scripts "$OVERLAY/"
+
+          # Replace working tree cleanly with upstream/main
+          git rm -rfq --ignore-unmatch .
+          git checkout upstream/main -- .
+
+          # Restore our CI/automation overlay and apply fork bundle ID patch
+          cp -R "$OVERLAY/.github" "$OVERLAY/scripts" "$OVERLAY/ci_scripts" .
+          rm -rf "$OVERLAY"
+          echo "$UPSTREAM_SHA" > .upstream-sha
+          python3 scripts/patch-fork.py
+
+          git config user.name "PureIDE CI Bot"
+          git config user.email "ops@pureide.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          SHORT_SHA="${UPSTREAM_SHA:0:10}"
+          git commit -m "chore: sync upstream PallavAg/mobile-dive@${SHORT_SHA}"
+          git push origin main
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Trigger TestFlight cloud build
+        if: steps.sync.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run build-testflight.yml --ref main

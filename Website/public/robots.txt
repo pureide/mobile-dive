@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://skydiveios.com/sitemap.xml
