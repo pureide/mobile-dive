@@ -41,3 +41,4 @@ waitlist*.json
 __pycache__/
 
 .taste-skill/
+node_modules/
