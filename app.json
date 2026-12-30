@@ -1,0 +1,15 @@
+{
+  "expo": {
+    "name": "PureIDE Mobile Dive",
+    "slug": "pureide-mobile-dive",
+    "version": "1.0.0",
+    "ios": {
+      "bundleIdentifier": "com.pureide.mobiledive"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "663d8daa-b33a-4081-b858-036b051bd34a"
+      }
+    }
+  }
+}

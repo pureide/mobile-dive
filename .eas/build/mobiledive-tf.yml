@@ -1,0 +1,220 @@
+build:
+  name: Build & Upload PureIDE Mobile Dive to TestFlight
+  steps:
+    - eas/checkout
+    - run:
+        name: Inspect Xcode & SDKs, install XcodeGen and Rust 1.95.0
+        command: |
+          set -euo pipefail
+          ls -ld /Applications/Xcode*.app || true
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos || true
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.95.0 --profile minimal
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup target add --toolchain 1.95.0 aarch64-apple-ios
+          rustup default 1.95.0
+          rustc --version
+
+    - run:
+        name: Download App Store profiles, build Rust + Xcode project, archive, verify & upload to TestFlight
+        command: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          WORK_TMP="$(mktemp -d)"
+          KC_PATH="$WORK_TMP/mobiledive.keychain-db"
+          KC_PASS="$(openssl rand -hex 24)"
+          cleanup() {
+            security delete-keychain "$KC_PATH" 2>/dev/null || true
+            rm -rf "$HOME/.appstoreconnect/private_keys" "$WORK_TMP" || true
+          }
+          trap cleanup EXIT
+
+          # 1. Decode ASC API key
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          P8_PATH="$HOME/.appstoreconnect/private_keys/AuthKey_${APPLE_ASC_KEY_ID}.p8"
+          printf '%s' "$APPLE_ASC_P8_B64" | base64 --decode > "$P8_PATH"
+          chmod 600 "$P8_PATH"
+
+          # 2. Query ASC for next build number AND download all 3 active IOS_APP_STORE provisioning profiles
+          python3 - "$P8_PATH" "$WORK_TMP/asc_meta.json" <<'PY'
+          import base64, json, os, pathlib, re, subprocess, sys, time, urllib.request
+
+          p8_path, out_json = sys.argv[1], sys.argv[2]
+          key_id = os.environ["APPLE_ASC_KEY_ID"]
+          issuer_id = os.environ["APPLE_ASC_ISSUER_ID"]
+
+          pyml = pathlib.Path("iOS/project.yml").read_text(encoding="utf-8")
+          m = re.search(r'CURRENT_PROJECT_VERSION:\s*["\']?(\d+)["\']?', pyml)
+          upstream_build = int(m.group(1)) if m else 45
+
+          def b64u(b: bytes) -> str:
+              return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+          def der_to_rs(der: bytes) -> bytes:
+              idx = 2 + (der[1] & 0x7f) if (der[1] & 0x80) else 2
+              r_len = der[idx + 1]
+              r = der[idx + 2 : idx + 2 + r_len]
+              idx = idx + 2 + r_len
+              s_len = der[idx + 1]
+              s = der[idx + 2 : idx + 2 + s_len]
+              return r.lstrip(b"\x00").rjust(32, b"\x00") + s.lstrip(b"\x00").rjust(32, b"\x00")
+
+          now = int(time.time())
+          h = b64u(json.dumps({"alg": "ES256", "kid": key_id, "typ": "JWT"}, separators=(",", ":")).encode())
+          p = b64u(json.dumps({"iss": issuer_id, "iat": now - 10, "exp": now + 600, "aud": "appstoreconnect-v1"}, separators=(",", ":")).encode())
+          der = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", p8_path], input=f"{h}.{p}".encode())
+          tok = f"{h}.{p}.{b64u(der_to_rs(der))}"
+
+          def asc_get(path: str):
+              req = urllib.request.Request(
+                  f"https://api.appstoreconnect.apple.com{path}",
+                  headers={"Authorization": f"Bearer {tok}"},
+              )
+              with urllib.request.urlopen(req, timeout=25) as resp:
+                  return json.loads(resp.read().decode())
+
+          apps = asc_get("/v1/apps?filter[bundleId]=com.pureide.mobiledive").get("data", [])
+          assert apps, "App com.pureide.mobiledive not found in ASC"
+          app_id = apps[0]["id"]
+          builds = asc_get(f"/v1/builds?filter[app]={app_id}&sort=-version&limit=5").get("data", [])
+          max_tf = max([int(b["attributes"]["version"]) for b in builds if str(b.get("attributes", {}).get("version", "")).isdigit()] + [0])
+          next_build = max(upstream_build, max_tf + 1)
+
+          # Install provisioning profiles into BOTH legacy and modern Xcode directories
+          pp_dirs = [
+              pathlib.Path.home() / "Library/MobileDevice/Provisioning Profiles",
+              pathlib.Path.home() / "Library/Developer/Xcode/UserData/Provisioning Profiles",
+          ]
+          for d in pp_dirs:
+              d.mkdir(parents=True, exist_ok=True)
+
+          profs = asc_get("/v1/profiles?limit=50").get("data", [])
+          needed = {
+              "MobileDive AppStore": None,
+              "MobileDiveRoute AppStore": None,
+              "DiveControls AppStore": None,
+          }
+          for pr in profs:
+              a = pr["attributes"]
+              name = a["name"]
+              if name in needed and a.get("profileState") == "ACTIVE":
+                  raw = base64.b64decode(a["profileContent"])
+                  uuid = a["uuid"]
+                  for d in pp_dirs:
+                      (d / f"{uuid}.mobileprovision").write_bytes(raw)
+                  needed[name] = uuid
+                  print(f"[asc] Installed profile {name} -> {uuid}")
+
+          assert all(needed.values()), f"Missing active profiles: {needed}"
+          pathlib.Path(out_json).write_text(json.dumps({
+              "app_id": app_id,
+              "build_number": str(next_build),
+              "profiles": needed,
+          }), encoding="utf-8")
+          print(f"[asc] App {app_id}, next_build={next_build}")
+          PY
+
+          BUILD_NUMBER="$(python3 -c "import json; print(json.load(open('$WORK_TMP/asc_meta.json'))['build_number'])")"
+          PROF_MAIN="$(python3 -c "import json; print(json.load(open('$WORK_TMP/asc_meta.json'))['profiles']['MobileDive AppStore'])")"
+          PROF_ROUTE="$(python3 -c "import json; print(json.load(open('$WORK_TMP/asc_meta.json'))['profiles']['MobileDiveRoute AppStore'])")"
+          PROF_CTRL="$(python3 -c "import json; print(json.load(open('$WORK_TMP/asc_meta.json'))['profiles']['DiveControls AppStore'])")"
+
+          # 3. Import Distribution P12 into ephemeral keychain and detect exact signing identity
+          P12_PATH="$WORK_TMP/dist.p12"
+          printf '%s' "$APPLE_DIST_P12_B64" | base64 --decode > "$P12_PATH"
+          security create-keychain -p "$KC_PASS" "$KC_PATH"
+          security set-keychain-settings -lut 21600 "$KC_PATH"
+          security unlock-keychain -p "$KC_PASS" "$KC_PATH"
+          security import "$P12_PATH" -P "$APPLE_DIST_P12_PASS" -A -t cert -f pkcs12 -k "$KC_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KC_PATH"
+          security list-keychains -d user -s "$KC_PATH" login.keychain-db
+          security find-identity -v -p codesigning "$KC_PATH"
+          CERT_CN="$(security find-identity -v -p codesigning "$KC_PATH" | python3 -c 'import re,sys; m=re.findall(r"\"([^\"]*Distribution[^\"]*)\"", sys.stdin.read()); print(m[0] if m else "")')"
+          echo "Detected signing identity: $CERT_CN"
+          test -n "$CERT_CN"
+          rm -f "$P12_PATH"
+
+          # 4. Patch fork identifiers & configure Manual App Store Distribution signing in iOS/project.yml
+          python3 scripts/patch-fork.py --team-id "$APPLE_TEAM_ID" --build-number "$BUILD_NUMBER"
+          python3 - "$CERT_CN" "$PROF_MAIN" "$PROF_ROUTE" "$PROF_CTRL" <<'PY'
+          import pathlib, re, sys
+          cert_cn, p_main, p_route, p_ctrl = sys.argv[1:5]
+          p = pathlib.Path("iOS/project.yml")
+          txt = p.read_text(encoding="utf-8")
+          txt = txt.replace("    CODE_SIGN_STYLE: Automatic\n", f'    CODE_SIGN_STYLE: Manual\n    CODE_SIGN_IDENTITY: "{cert_cn}"\n', 1)
+          # Inject per-target PROVISIONING_PROFILE_SPECIFIER right after each PRODUCT_BUNDLE_IDENTIFIER line
+          mapping = {
+              "com.pureide.mobiledive": p_main,
+              "com.pureide.mobiledive.route": p_route,
+              "com.pureide.mobiledive.Controls": p_ctrl,
+          }
+          def repl(m):
+              bid = m.group(1)
+              uuid = mapping[bid]
+              return f'{m.group(0)}\n        PROVISIONING_PROFILE_SPECIFIER: "{uuid}"\n        CODE_SIGN_STYLE: Manual\n        CODE_SIGN_IDENTITY: "{cert_cn}"'
+          txt = re.sub(r'^        PRODUCT_BUNDLE_IDENTIFIER: (com\.pureide\.mobiledive(?:\.route|\.Controls)?)$', repl, txt, flags=re.M)
+          p.write_text(txt, encoding="utf-8")
+          print("[sign] Patched iOS/project.yml with Manual App Store profiles")
+          PY
+
+          # 5. Prepare WebRTC, CoreAIModels, Rust static library & XcodeGen project
+          FLIGHT_FETCH_LOCKED=1 bash Tools/prepare.sh
+
+          # 6. Resolve SwiftPM packages & Archive
+          xcodebuild -resolvePackageDependencies \
+            -project build/TestFlight/src/MobileDive.xcodeproj \
+            -scheme MobileDive
+
+          xcodebuild archive \
+            -project build/TestFlight/src/MobileDive.xcodeproj \
+            -scheme MobileDive \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$WORK_TMP/MobileDive.xcarchive" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID"
+
+          # 7. Verify archive integrity (Tests/Flight/archive.py)
+          python3 Tests/Flight/archive.py "$WORK_TMP/MobileDive.xcarchive"
+
+          # 8. Export App Store / TestFlight IPA with manual profiles
+          cat > "$WORK_TMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>export</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>teamID</key><string>${APPLE_TEAM_ID}</string>
+            <key>signingCertificate</key><string>${CERT_CN}</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>com.pureide.mobiledive</key><string>MobileDive AppStore</string>
+              <key>com.pureide.mobiledive.route</key><string>MobileDiveRoute AppStore</string>
+              <key>com.pureide.mobiledive.Controls</key><string>DiveControls AppStore</string>
+            </dict>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+            <key>uploadSymbols</key><true/>
+          </dict>
+          </plist>
+          PLIST
+
+          xcodebuild -exportArchive \
+            -archivePath "$WORK_TMP/MobileDive.xcarchive" \
+            -exportPath "$WORK_TMP/export" \
+            -exportOptionsPlist "$WORK_TMP/ExportOptions.plist"
+
+          IPA_PATH="$(find "$WORK_TMP/export" -name "*.ipa" | head -n 1)"
+          ls -lh "$IPA_PATH"
+
+          # 9. Upload signed IPA straight to App Store Connect / TestFlight
+          xcrun altool --upload-app --type ios -f "$IPA_PATH" \
+            --apiKey "$APPLE_ASC_KEY_ID" \
+            --apiIssuer "$APPLE_ASC_ISSUER_ID"
+          echo "=== UPLOAD TO TESTFLIGHT SUCCEEDED ==="

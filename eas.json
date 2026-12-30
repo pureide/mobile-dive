@@ -1,0 +1,16 @@
+{
+  "cli": {
+    "version": ">= 12.0.0",
+    "appVersionSource": "local"
+  },
+  "build": {
+    "production": {
+      "environment": "production",
+      "withoutCredentials": true,
+      "ios": {
+        "image": "macos-tahoe-26.6-xcode-27.2",
+        "config": "mobiledive-tf.yml"
+      }
+    }
+  }
+}
